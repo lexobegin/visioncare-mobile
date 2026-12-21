@@ -2,6 +2,7 @@ import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Text } from 'react-native';
 
 import { colores, tamaños } from '@/constants/tema';
+import { useNotificacionesPush } from '@/hooks/useNotificacionesPush';
 import PantallaInicio from '@/screens/inicio/PantallaInicio';
 import PantallaVoz from '@/screens/voz/PantallaVoz';
 import PantallaCamara from '@/screens/camara/PantallaCamara';
@@ -25,6 +26,9 @@ import type { AppTabsParamList } from './NavigationTypes';
 const Tabs = createBottomTabNavigator<AppTabsParamList>();
 
 export default function AppTabs() {
+  // Push del admin/institución: registra el token y las lee en voz alta
+  useNotificacionesPush();
+
   return (
     <Tabs.Navigator
       screenOptions={{
