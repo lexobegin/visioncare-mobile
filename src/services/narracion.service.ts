@@ -65,6 +65,13 @@ export interface FotogramaCapturado {
 export interface ConfigNarracion {
   /** Captura un fotograma desde la cámara activa (o null si no lista) */
   capturarFotograma: () => Promise<FotogramaCapturado | null>;
+  /**
+   * Analizador alternativo por fotograma (p. ej. verificación
+   * local de billetes N3). Si se omite, se usa el backend.
+   */
+  analizarFotograma?: (
+    fotograma: FotogramaCapturado,
+  ) => Promise<AnalisisContinuoResponse>;
   /** CU03 — modo_bajo_consumo (el backend alarga el intervalo) */
   bajoConsumo: boolean;
   /** CU03 — vibracion_habilitada (HU19) */
@@ -269,21 +276,27 @@ class NarracionService {
         msSiguiente = INTERVALO_SIN_CAMARA_MS;
       } else {
         // ─── 2. Analizar (efímero — backend prioriza HU17) ───
-        const ubicacion = this.ubicacionCache ?? undefined;
+        let respuesta: AnalisisContinuoResponse;
+        if (this.config.analizarFotograma) {
+          // Análisis local alternativo (p. ej. billetes N3)
+          respuesta = await this.config.analizarFotograma(fotograma);
+        } else {
+          const ubicacion = this.ubicacionCache ?? undefined;
 
-        const respuesta = await analizarFotograma({
-          uri: fotograma.uri,
-          ancho: fotograma.ancho,
-          alto: fotograma.alto,
-          bajoConsumo: this.config.bajoConsumo,
-          // T19 — lectura continua: OCR efímero en el backend
-          ...(this.config.modoLectura && { tipoAnalisis: 'OCR' as const }),
-          ...(ubicacion && {
-            latitud: ubicacion.latitud,
-            longitud: ubicacion.longitud,
-            precisionGps: ubicacion.precisionGps,
-          }),
-        });
+          respuesta = await analizarFotograma({
+            uri: fotograma.uri,
+            ancho: fotograma.ancho,
+            alto: fotograma.alto,
+            bajoConsumo: this.config.bajoConsumo,
+            // T19 — lectura continua: OCR efímero en el backend
+            ...(this.config.modoLectura && { tipoAnalisis: 'OCR' as const }),
+            ...(ubicacion && {
+              latitud: ubicacion.latitud,
+              longitud: ubicacion.longitud,
+              precisionGps: ubicacion.precisionGps,
+            }),
+          });
+        }
 
         // ─── 3. Narración con prioridad ───
         this.manejarRespuesta(respuesta);

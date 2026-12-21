@@ -8,8 +8,8 @@
  */
 
 export const ENV = {
-  apiUrl: process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:3000/api/v1',
-  iaUrl: process.env.EXPO_PUBLIC_IA_URL ?? 'http://localhost:8000/api/v1',
+  apiUrl: process.env.EXPO_PUBLIC_API_URL ?? 'https://visioncare-backend.duckdns.org/api/v1',
+  iaUrl: process.env.EXPO_PUBLIC_IA_URL ?? 'https://visioncare-backend.duckdns.org/ia',
   appName: process.env.EXPO_PUBLIC_APP_NAME ?? 'VisionCare AI',
   /** projectId de `eas init` (extra.eas.projectId) para ExpoPushToken */
   expoProjectId: process.env.EXPO_PUBLIC_EAS_PROJECT_ID ?? '',
