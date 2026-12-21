@@ -53,10 +53,13 @@
 import * as tf from '@tensorflow/tfjs';
 import { decodeJpeg } from '@tensorflow/tfjs-react-native';
 import { toByteArray } from 'base64-js';
-import { Asset } from 'expo-asset';
 import * as FileSystem from 'expo-file-system/legacy';
 
 import { prepararTensorflow } from './modelo-local.servicio';
+import {
+  crearHandlerPesos,
+  type ModeloJsonPesos,
+} from './pesos-asset';
 
 import peso1 from '../../assets/models/calle/group1-shard1of5.bin';
 import peso2 from '../../assets/models/calle/group1-shard2of5.bin';
@@ -190,14 +193,6 @@ function datosDeClase(clase: string): EtiquetaCalle {
 
 // ─── Estado del motor ───
 
-interface ModeloJsonCalle {
-  modelTopology: unknown;
-  weightsManifest: Array<{
-    paths: string[];
-    weights: Array<{ name: string; shape: number[]; dtype: string }>;
-  }>;
-}
-
 let promesaModeloCalle: Promise<tf.GraphModel> | null = null;
 
 /** Info del motor para banners/estado de la UI */
@@ -215,56 +210,7 @@ export function resumenModeloCalle(): {
   };
 }
 
-// ─── IOHandler propio (mismo patrón que el servicio v2) ───
-
-async function bytesDeAsset(assetId: number): Promise<Uint8Array> {
-  const asset = Asset.fromModule(assetId);
-
-  if (!asset.localUri) {
-    await asset.downloadAsync();
-  }
-
-  const uri = asset.localUri ?? asset.uri;
-  if (!uri) {
-    throw new Error('Asset de pesos de calle sin URI (¿"bin" en assetExts?)');
-  }
-
-  if (uri.startsWith('http')) {
-    const respuesta = await fetch(uri);
-    if (!respuesta.ok) {
-      throw new Error(`Fetch de shard de calle falló: HTTP ${respuesta.status}`);
-    }
-    return new Uint8Array(await respuesta.arrayBuffer());
-  }
-
-  const base64 = await FileSystem.readAsStringAsync(uri, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
-  return toByteArray(base64);
-}
-
-function crearHandlerCalle(
-  modeloJson: ModeloJsonCalle,
-  pesosIds: number[],
-): tf.io.IOHandler {
-  return {
-    load: async () => {
-      const buffers = await Promise.all(pesosIds.map(bytesDeAsset));
-      const total = buffers.reduce((n, b) => n + b.byteLength, 0);
-      const pesos = new Uint8Array(total);
-      let offset = 0;
-      for (const b of buffers) {
-        pesos.set(b, offset);
-        offset += b.byteLength;
-      }
-      return {
-        modelTopology: modeloJson.modelTopology,
-        weightSpecs: modeloJson.weightsManifest.flatMap((g) => g.weights),
-        weightData: pesos.buffer,
-      } as tf.io.ModelArtifacts;
-    },
-  };
-}
+// ─── IOHandler de pesos: `pesos-asset.ts` (bytes crudos, en serie) ───
 
 // ─── Carga del grafo (singleton con warmup) ───
 
@@ -273,13 +219,13 @@ export async function cargarModeloCalle(): Promise<tf.GraphModel> {
 
   if (!promesaModeloCalle) {
     promesaModeloCalle = (async () => {
-      const modeloJson = modeloJsonAsset as unknown as ModeloJsonCalle;
+      const modeloJson = modeloJsonAsset as unknown as ModeloJsonPesos;
 
       const nPesos = modeloJson.weightsManifest.flatMap((g) => g.weights).length;
       console.log('[IA calle] weightSpecs count:', nPesos);
 
       const modelo = await tf.loadGraphModel(
-        crearHandlerCalle(modeloJson, [peso1, peso2, peso3, peso4, peso5]),
+        crearHandlerPesos(modeloJson, [peso1, peso2, peso3, peso4, peso5]),
       );
 
       // Warmup EN EL MISMO TAMAÑO FIJO que la inferencia real, dtype

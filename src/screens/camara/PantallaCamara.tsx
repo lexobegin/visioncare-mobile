@@ -20,13 +20,20 @@ import { PanelResultadoAnalisis } from '@/components/PanelResultadoAnalisis';
 import { colores, tamaños } from '@/constants/tema';
 import { useModoContinuo } from '@/hooks/useModoContinuo';
 import { useTTS } from '@/hooks/useTTS';
+import {
+  analizarBilleteLocal,
+  cargarModelosBillete,
+  type ResultadoBilleteLocal,
+} from '@/ia-local';
 import { obtenerUbicacion } from '@/services/location.service';
 import type { FotogramaCapturado as FotogramaTipo } from '@/services/narracion.service';
 import type { AppTabsParamList } from '@/navigation/NavigationTypes';
 import {
   INFO_TIPO_ANALISIS,
   TIPOS_ANALISIS,
+  type AnalisisContinuoResponse,
   type CapturaResponse,
+  type EstimacionAutenticidad,
   type TipoAnalisis,
 } from '@/types';
 import { mensajeDeError } from '@/types';
@@ -60,6 +67,88 @@ import { mensajeDeError } from '@/types';
 
 const MAX_HISTORIAL = 5;
 
+/** Resultado local de billetes → forma CapturaResponse para el panel/historial */
+function respuestaBilleteLocal(r: ResultadoBilleteLocal): CapturaResponse {
+  const autenticidad: EstimacionAutenticidad =
+    r.veredicto === 'AUTENTICO'
+      ? 'PROBABLEMENTE_AUTENTICO'
+      : r.veredicto === 'FALSO'
+        ? 'PROBABLEMENTE_SOSPECHOSO'
+        : 'INDETERMINADO';
+
+  return {
+    id_captura: Date.now(),
+    id_usuario: 0,
+    tipo_captura: 'BILLETES',
+    origen: 'CAMARA',
+    fecha_captura: new Date().toISOString(),
+    procesada: true,
+    estado: 'PROCESADA',
+    tipo_analisis: 'BILLETES',
+    billete: {
+      moneda: null,
+      denominacion: null,
+      confianza: r.confianzaDeteccion,
+      autenticidad_estimacion: autenticidad,
+      confianza_autenticidad: r.probabilidadReal,
+      observaciones: r.mensajeVoz,
+    },
+    resumen_voz: r.mensajeVoz,
+    ia_disponible: true,
+  };
+}
+
+/** Respuesta silenciosa (símbolo ausente / ambiguo / mismo veredicto reciente) */
+function respuestaSilencioBillete(
+  r: ResultadoBilleteLocal,
+): AnalisisContinuoResponse {
+  return {
+    nivel_novedad: 'SILENCIO',
+    mensaje_voz: null,
+    meta: {
+      duracion_ms: r.latenciaMs,
+      detecciones: r.bbox ? 1 : 0,
+      siguiente_analisis_ms: 3000,
+    },
+  };
+}
+
+/** Resultado local de billetes → respuesta del modo continuo */
+function respuestaBilleteContinuo(
+  r: ResultadoBilleteLocal,
+): AnalisisContinuoResponse {
+  const metaBase = {
+    duracion_ms: r.latenciaMs,
+    detecciones: r.bbox ? 1 : 0,
+  };
+
+  if (r.veredicto === 'FALSO') {
+    return {
+      nivel_novedad: 'ALERTA',
+      mensaje_voz: r.mensajeVoz,
+      alerta: {
+        id_alerta: 0,
+        tipo_alerta: 'BILLETE_SOSPECHOSO',
+        nivel: 'CRITICO',
+        prioridad: 1,
+        canal: 'VIBRACION,MULTICANAL',
+        mensaje: r.mensajeVoz,
+      },
+      meta: { ...metaBase, siguiente_analisis_ms: 5000 },
+    };
+  }
+
+  if (r.veredicto === 'AUTENTICO') {
+    return {
+      nivel_novedad: 'INFO',
+      mensaje_voz: r.mensajeVoz,
+      meta: { ...metaBase, siguiente_analisis_ms: 5000 },
+    };
+  }
+
+  return respuestaSilencioBillete(r);
+}
+
 export default function PantallaCamara() {
   const { anunciar } = useTTS();
 
@@ -72,21 +161,93 @@ export default function PantallaCamara() {
   const camaraRef = useRef<CameraView>(null);
   const [permiso, pedirPermiso] = useCameraPermissions();
   const [camaraLista, setCamaraLista] = useState(false);
-
-  // ─── Modo Continuo (servicio T17) ───
-  const modoContinuo = useModoContinuo(capturarFotograma);
+  const [torchBillete, setTorchBillete] = useState(false);
 
   // ─── Análisis puntual ───
   const [tipoSeleccionado, setTipoSeleccionado] = useState<TipoAnalisis>('OBJETOS');
+  const esBillete = tipoSeleccionado === 'BILLETES';
   const [procesandoCaptura, setProcesandoCaptura] = useState(false);
   const [ultimoResultado, setUltimoResultado] = useState<CapturaResponse | null>(null);
   const [historial, setHistorial] = useState<CapturaResponse[]>([]);
   const [error, setError] = useState<string | null>(null);
 
+  /**
+   * Dispara una foto. En modo BILLETES enciende la linterna/flash
+   * brevemente (como el flash de una cámara fotográfica) para
+   * iluminar el billete durante la captura.
+   */
+  const tomarFoto = useCallback(
+    async (opciones: { quality: number; skipProcessing?: boolean }) => {
+      if (!esBillete) {
+        return camaraRef.current?.takePictureAsync(opciones);
+      }
+
+      setTorchBillete(true);
+      try {
+        // Deja que la luz estabilice la exposición/enfoque antes del disparo
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        return await camaraRef.current?.takePictureAsync(opciones);
+      } finally {
+        // Mantiene el destello un instante más y lo apaga
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        setTorchBillete(false);
+      }
+    },
+    [esBillete],
+  );
+
+  // ─── Modo Continuo (servicio T17) ───
+  const modoContinuo = useModoContinuo(capturarFotograma);
+  const ultimoBilleteContinuoRef = useRef<{
+    veredicto: ResultadoBilleteLocal['veredicto'];
+    ts: number;
+  } | null>(null);
+
+  /** Precarga del modelo local de billetes al elegir "Billetes" */
+  useEffect(() => {
+    if (!esBillete) return;
+    void cargarModelosBillete().catch((e) => {
+      console.warn('[Billetes] No se pudieron precargar los modelos:', e);
+    });
+  }, [esBillete]);
+
+  /** Analizador local para el modo continuo cuando el tipo es BILLETES */
+  const analizarFotogramaBillete = useCallback(
+    async (fotograma: FotogramaTipo): Promise<AnalisisContinuoResponse> => {
+      const resultado = await analizarBilleteLocal(fotograma.uri);
+
+      // Evita repetir el mismo veredicto en cada ciclo mientras el
+      // billete sigue frente a la cámara (el backend hace lo mismo).
+      if (resultado.veredicto === 'FALSO' || resultado.veredicto === 'AUTENTICO') {
+        const ahora = Date.now();
+        const previo = ultimoBilleteContinuoRef.current;
+        if (
+          previo &&
+          previo.veredicto === resultado.veredicto &&
+          ahora - previo.ts < 12_000
+        ) {
+          return respuestaSilencioBillete(resultado);
+        }
+        ultimoBilleteContinuoRef.current = {
+          veredicto: resultado.veredicto,
+          ts: ahora,
+        };
+      }
+
+      return respuestaBilleteContinuo(resultado);
+    },
+    [],
+  );
+
+  const activarModoBilletes = useCallback(() => {
+    ultimoBilleteContinuoRef.current = null;
+    modoContinuo.activar({ analizarFotograma: analizarFotogramaBillete });
+  }, [modoContinuo, analizarFotogramaBillete]);
+
   // ─── Captura de fotograma para el Modo Continuo (inyectada) ───
   async function capturarFotograma(): Promise<FotogramaTipo | null> {
     try {
-      const foto = await camaraRef.current?.takePictureAsync({
+      const foto = await tomarFoto({
         quality: 0.6, // fotogramas efímeros: menos bytes
         skipProcessing: false,
       });
@@ -107,11 +268,19 @@ export default function PantallaCamara() {
     const params = route.params;
     if (!params) return;
 
-    if (params.activarModoContinuo && !modoContinuo.activo) {
-      modoContinuo.activar();
-    }
+    const esBilleteParam = params.tipoAnalisis === 'BILLETES';
+
     if (params.tipoAnalisis) {
+      // Sincroniza el tipo pedido por voz/navegación con el chip activo
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setTipoSeleccionado(params.tipoAnalisis);
+    }
+    if (params.activarModoContinuo && !modoContinuo.activo) {
+      if (esBilleteParam) {
+        activarModoBilletes();
+      } else {
+        modoContinuo.activar();
+      }
     }
 
     // Consumir los params (evita re-activar al re-render)
@@ -134,15 +303,25 @@ export default function PantallaCamara() {
 
     setProcesandoCaptura(true);
     setError(null);
-    anunciar('Capturando', { forzar: true });
+    anunciar(esBillete ? 'Verificando billete' : 'Capturando', { forzar: true });
 
     try {
-      const foto = await camaraRef.current?.takePictureAsync({
+      const foto = await tomarFoto({
         quality: 0.7,
         skipProcessing: false,
       });
       if (!foto?.uri) {
         throw new Error('No se pudo capturar la imagen. Intenta de nuevo.');
+      }
+
+      // ─── BILLETES: verificación LOCAL (symbol_det → symbol_cls) ───
+      if (esBillete) {
+        const resultado = await analizarBilleteLocal(foto.uri);
+        const respuesta = respuestaBilleteLocal(resultado);
+        setUltimoResultado(respuesta);
+        setHistorial((prev) => [respuesta, ...prev].slice(0, MAX_HISTORIAL));
+        anunciar(resultado.mensajeVoz, { forzar: true });
+        return;
       }
 
       const ubicacion = await obtenerUbicacion();
@@ -176,7 +355,12 @@ export default function PantallaCamara() {
     } catch (e) {
       const m = mensajeDeError(e);
       setError(m);
-      anunciar(`No se pudo enviar la captura. ${m}`, { forzar: true });
+      anunciar(
+        esBillete
+          ? `No se pudo verificar el billete. ${m}`
+          : `No se pudo enviar la captura. ${m}`,
+        { forzar: true },
+      );
     } finally {
       setProcesandoCaptura(false); // el overlay NUNCA se queda pegado
     }
@@ -185,8 +369,10 @@ export default function PantallaCamara() {
     camaraLista,
     modoContinuo.activo,
     tipoSeleccionado,
+    esBillete,
     accion,
     anunciar,
+    tomarFoto,
   ]);
 
   // ═══════════════ ALTERNAR MODO CONTINUO ═══════════════
@@ -208,6 +394,13 @@ export default function PantallaCamara() {
           'que quieras leer; te lo leeré en voz alta.',
         { forzar: true },
       );
+    } else if (esBillete) {
+      activarModoBilletes();
+      anunciar(
+        'Verificación continua de billetes activada. Enfoca el billete ' +
+          'y te diré si pasa la verificación.',
+        { forzar: true },
+      );
     } else {
       modoContinuo.activar();
       anunciar(
@@ -215,7 +408,13 @@ export default function PantallaCamara() {
         { forzar: true },
       );
     }
-  }, [modoContinuo, tipoSeleccionado, anunciar]);
+  }, [
+    modoContinuo,
+    tipoSeleccionado,
+    esBillete,
+    activarModoBilletes,
+    anunciar,
+  ]);
 
   // ═══════════════ PERMISOS (S1) ═══════════════
 
@@ -255,6 +454,8 @@ export default function PantallaCamara() {
         ref={camaraRef}
         style={StyleSheet.absoluteFill}
         facing="back"
+        enableTorch={torchBillete}
+        flash={torchBillete ? 'on' : 'off'}
         onCameraReady={() => setCamaraLista(true)}
         onMountError={() =>
           setError('No se pudo iniciar la cámara. ¿Otra app la está usando?')
@@ -320,7 +521,10 @@ export default function PantallaCamara() {
         <View style={estilos.overlayProcesando} accessibilityLiveRegion="polite">
           <ActivityIndicator size="large" color="#ffffff" />
           <Text style={estilos.procesandoTexto}>
-            {info.icono} Analizando: {info.etiqueta}…
+            {info.icono}{' '}
+            {esBillete
+              ? 'Verificando billete…'
+              : `Analizando: ${info.etiqueta}…`}
           </Text>
         </View>
       )}

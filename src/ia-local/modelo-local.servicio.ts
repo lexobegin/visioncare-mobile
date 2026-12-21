@@ -16,10 +16,11 @@
  * + el PERFIL (guía exacta en README-PASO2.md). Nada más.
  *
  * Pesos empaquetados en assets/models/<carpeta>/ (model.json
- * + shards .bin). Se cargan con un IOHandler propio sobre
- * expo-asset + expo-file-system/legacy:
+ * + shards .bin). Se cargan con el IOHandler compartido de
+ * `pesos-asset.ts` (expo-asset + expo-file-system):
  *   - Expo Go (dev): metro sirve los assets por HTTP → fetch.
- *   - build release: asset local → readAsStringAsync base64.
+ *   - build release: asset local → `File.bytes()` (bytes crudos,
+ *     shards en serie, sin base64 → sin pico de memoria).
  * Así NO dependemos de react-native-fs en runtime (el shim
  * del metro config cubre la referencia estática de
  * bundle_resource_io.js; este servicio no la usa).
@@ -32,8 +33,12 @@
 import * as tf from '@tensorflow/tfjs';
 import { decodeJpeg } from '@tensorflow/tfjs-react-native';
 import { toByteArray } from 'base64-js';
-import { Asset } from 'expo-asset';
 import * as FileSystem from 'expo-file-system/legacy'; // ← Fix 1: evita WARN
+
+import {
+  crearHandlerPesos,
+  type ModeloJsonPesos,
+} from './pesos-asset';
 
 import peso1 from '../../assets/models/visioncare/group1-shard1of3.bin';
 import peso2 from '../../assets/models/visioncare/group1-shard2of3.bin';
@@ -104,14 +109,6 @@ const PERFIL: PerfilModelo = {
 //   tamanioPesosMb: 5.0, // ← lo que imprime el paso 11 del notebook
 // };
 
-interface ModeloJsonTf {
-  modelTopology: unknown;
-  weightsManifest: Array<{
-    paths: string[];
-    weights: Array<{ name: string; shape: number[]; dtype: string }>;
-  }>;
-}
-
 const ALTO = 100;
 const ANCHO = 100;
 const CANALES = 3;
@@ -156,63 +153,7 @@ export async function prepararTensorflow(): Promise<string> {
   return tf.getBackend();
 }
 
-// ─── IOHandler propio (expo-asset + expo-file-system, sin RNFS) ───
-
-/** Fix 2: fuerza downloadAsync si el asset aún no está local */
-async function bytesDeAsset(assetId: number): Promise<Uint8Array> {
-  const asset = Asset.fromModule(assetId);
-
-  if (!asset.localUri) {
-    await asset.downloadAsync();
-  }
-
-  const uri = asset.localUri ?? asset.uri;
-  if (!uri) {
-    throw new Error('Asset de pesos sin URI (¿falta "bin" en assetExts?)');
-  }
-
-  if (uri.startsWith('http')) {
-    // Expo Go / metro dev: el asset se sirve por HTTP
-    const respuesta = await fetch(uri);
-    if (!respuesta.ok) {
-      throw new Error(`Fetch de shard falló: HTTP ${respuesta.status}`);
-    }
-    return new Uint8Array(await respuesta.arrayBuffer());
-  }
-
-  // Build release: archivo local dentro del paquete
-  const base64 = await FileSystem.readAsStringAsync(uri, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
-  return toByteArray(base64);
-}
-
-/** Fix 3: concatena TODOS los grupos de weightsManifest */
-function crearHandlerEcoscan(
-  modeloJson: ModeloJsonTf,
-  pesosIds: number[],
-): tf.io.IOHandler {
-  return {
-    load: async () => {
-      const buffers = await Promise.all(pesosIds.map(bytesDeAsset));
-      const total = buffers.reduce((n, b) => n + b.byteLength, 0);
-      const pesos = new Uint8Array(total);
-      let offset = 0;
-      for (const b of buffers) {
-        pesos.set(b, offset);
-        offset += b.byteLength;
-      }
-      const weightSpecs = modeloJson.weightsManifest.flatMap(
-        (g) => g.weights,
-      );
-      return {
-        modelTopology: modeloJson.modelTopology,
-        weightSpecs,
-        weightData: pesos.buffer,
-      } as tf.io.ModelArtifacts;
-    },
-  };
-}
+// ─── IOHandler de pesos: `pesos-asset.ts` (bytes crudos, en serie) ───
 
 // ─── Carga del modelo (singleton con warmup) ───
 
@@ -225,7 +166,7 @@ export async function cargarModeloLocal(): Promise<tf.LayersModel> {
 
   if (!promesaCarga) {
     promesaCarga = (async () => {
-      const modeloJson = modeloJsonAsset as unknown as ModeloJsonTf;
+      const modeloJson = modeloJsonAsset as unknown as ModeloJsonPesos;
 
       // Fix 3b: validación legible
       const weightSpecs = modeloJson.weightsManifest.flatMap(
@@ -239,7 +180,7 @@ export async function cargarModeloLocal(): Promise<tf.LayersModel> {
       }
 
       const modelo = await tf.loadLayersModel(
-        crearHandlerEcoscan(modeloJson, [peso1, peso2, peso3]),
+        crearHandlerPesos(modeloJson, [peso1, peso2, peso3]),
       );
 
       // Fix 4: warmup con dataSync() forzado + try/catch

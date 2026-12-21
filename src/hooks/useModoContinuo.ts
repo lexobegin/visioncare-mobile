@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import type { AnalisisContinuoResponse } from '@/types';
+
 import { useAuth } from '@/context/AuthContext';
 import {
   narracionService,
@@ -38,15 +40,25 @@ export function useModoContinuo(
   // Ref estable: la función de captura más reciente sin
   // re-suscribir el servicio en cada render de la pantalla
   const capturarRef = useRef(capturarFotograma);
-  capturarRef.current = capturarFotograma;
+  useEffect(() => {
+    capturarRef.current = capturarFotograma;
+  }, [capturarFotograma]);
 
   // Suscripción al estado del servicio
   useEffect(() => narracionService.suscribir(setEstado), []);
 
   const activar = useCallback(
-    (opciones?: { modoLectura?: boolean }) => {
+    (opciones?: {
+      modoLectura?: boolean;
+      analizarFotograma?: (
+        fotograma: FotogramaCapturado,
+      ) => Promise<AnalisisContinuoResponse>;
+    }) => {
       narracionService.activar({
         capturarFotograma: () => capturarRef.current(),
+        ...(opciones?.analizarFotograma && {
+          analizarFotograma: opciones.analizarFotograma,
+        }),
         bajoConsumo: preferencias?.modo_bajo_consumo ?? false,
         vibracionHabilitada: preferencias?.vibracion_habilitada ?? true,
         modoLectura: opciones?.modoLectura ?? false,
