@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "66252406291",
+    "project_id": "visioncare-push",
+    "storage_bucket": "visioncare-push.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:66252406291:android:0c0f12c05eb4329ae409e6",
+        "android_client_info": {
+          "package_name": "com.visioncare.ai"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyC5wQHwtHwBr8GyT-loRs0yWlPUIiO9OKs"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
